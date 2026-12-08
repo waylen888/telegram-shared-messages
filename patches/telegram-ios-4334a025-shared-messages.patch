@@ -1,0 +1,693 @@
+diff --git a/submodules/TelegramCore/Sources/Account/Account.swift b/submodules/TelegramCore/Sources/Account/Account.swift
+index c3f81b5f1..67a956732 100644
+--- a/submodules/TelegramCore/Sources/Account/Account.swift
++++ b/submodules/TelegramCore/Sources/Account/Account.swift
+@@ -345,6 +345,11 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
+                 |> mapToSignal { localizationSettings, proxySettings, networkEngine, leanSyncCoreInputs -> Signal<AccountResult, NoError> in
+                     return postbox.transaction { transaction -> (PostboxCoding?, LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, Bool) in
+                         var state = transaction.getState()
++                        if LocalDinnerDemo.enabled, state == nil, id == LocalDinnerDemo.ann || id == LocalDinnerDemo.bob {
++                            let initial = LocalDinnerDemo.seed(transaction, id: id)
++                            transaction.setState(initial)
++                            state = initial
++                        }
+                         if state == nil, let backupData = backupData {
+                             let backupState = AuthorizedAccountState(isTestingEnvironment: beginWithTestingEnvironment, masterDatacenterId: backupData.masterDatacenterId, peerId: PeerId(backupData.peerId), state: nil, invalidatedChannels: [])
+                             state = backupState
+@@ -397,6 +402,9 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
+                                     |> mapToSignal { phoneNumber in
+                                         return initializedNetwork(accountId: id, arguments: networkArguments, supplementary: supplementary, datacenterId: Int(authorizedState.masterDatacenterId), keychain: keychain, basePath: path, testingEnvironment: authorizedState.isTestingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngine: networkEngine, phoneNumber: phoneNumber, useRequestTimeoutTimers: useRequestTimeoutTimers, appConfiguration: appConfig, awaitsLaunchLead: !supplementary)
+                                         |> map { network -> AccountResult in
++                                            if LocalDinnerDemo.enabled, id == LocalDinnerDemo.ann || id == LocalDinnerDemo.bob {
++                                                LocalDinnerDemo.register(id: id, postbox: postbox)
++                                            }
+                                             return .authorized(Account(accountManager: accountManager, id: id, basePath: path, testingEnvironment: authorizedState.isTestingEnvironment, postbox: postbox, network: network, networkArguments: networkArguments, peerId: authorizedState.peerId, auxiliaryMethods: auxiliaryMethods, supplementary: supplementary, isSupportUser: isSupportUser, useLeanSyncCore: useLeanSyncCore))
+                                         }
+                                     }
+diff --git a/submodules/TelegramCore/Sources/Account/DinnerRevisionLog.swift b/submodules/TelegramCore/Sources/Account/DinnerRevisionLog.swift
+new file mode 100644
+index 000000000..ea78c25ea
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Account/DinnerRevisionLog.swift
+@@ -0,0 +1,52 @@
++import Foundation
++
++/// The two local accounts share this journal. Its array positions are revision numbers.
++public struct DinnerRevision: Codable, Equatable {
++    public let author: String
++    public let text: String
++    public let date: Date
++}
++
++public enum DinnerRevisionError: LocalizedError {
++    case conflict, empty
++    public var errorDescription: String? {
++        switch self {
++        case .conflict: return "This notice has changed. Open the latest version and try again."
++        case .empty: return "Enter the dinner notice before saving."
++        }
++    }
++}
++
++public final class DinnerRevisionLog {
++    private let url: URL
++    private let lock = NSLock()
++
++    public init(url: URL) {
++        self.url = url
++    }
++
++    private func read() throws -> [DinnerRevision] {
++        do {
++            return try JSONDecoder().decode([DinnerRevision].self, from: Data(contentsOf: url))
++        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
++            return []
++        }
++    }
++
++    public func history() throws -> [DinnerRevision] {
++        lock.lock()
++        defer { lock.unlock() }
++        return try read()
++    }
++
++    public func append(author: String, text: String, basedOn: Int) throws -> [DinnerRevision] {
++        lock.lock()
++        defer { lock.unlock() }
++        var revisions = try read()
++        guard revisions.count == basedOn else { throw DinnerRevisionError.conflict }
++        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DinnerRevisionError.empty }
++        revisions.append(DinnerRevision(author: author, text: text, date: Date()))
++        try JSONEncoder().encode(revisions).write(to: url, options: .atomic)
++        return revisions
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/Account/LocalDinnerDemo.swift b/submodules/TelegramCore/Sources/Account/LocalDinnerDemo.swift
+new file mode 100644
+index 000000000..c29a8d34c
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Account/LocalDinnerDemo.swift
+@@ -0,0 +1,127 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++public enum LocalDinnerDemo {
++    public static var enabled: Bool {
++        #if targetEnvironment(simulator)
++        return CommandLine.arguments.contains("--local-dinner-demo")
++        #else
++        return false
++        #endif
++    }
++
++    public static let ann = AccountRecordId(rawValue: 79001)
++    public static let bob = AccountRecordId(rawValue: 79002)
++    private static let queue = DispatchQueue(label: "local.dinner.projection")
++    private static var databases: [(id: AccountRecordId, postbox: Postbox)] = []
++    private static var journal: DinnerRevisionLog?
++
++    public static func peer(_ record: AccountRecordId) -> PeerId {
++        PeerId(namespace: Namespaces.Peer.CloudUser, id: ._internalFromInt64Value(record.int64))
++    }
++
++    public static func partner(_ record: AccountRecordId) -> PeerId {
++        peer(record == ann ? bob : ann)
++    }
++
++    /// The peer of a journal author name ("Ann" or "Bob").
++    public static func authorPeer(_ name: String) -> PeerId {
++        peer(name == "Ann" ? ann : bob)
++    }
++
++    public static func configure(root: String, manager: AccountManager<TelegramAccountManagerTypes>) -> Signal<Void, NoError> {
++        journal = DinnerRevisionLog(url: URL(fileURLWithPath: root).appendingPathComponent("dinner-versions.json"))
++        return manager.transaction { transaction in
++            for id in [ann, bob] {
++                transaction.updateRecord(id) { existing in
++                    existing ?? AccountRecord(id: id, attributes: [], temporarySessionId: nil)
++                }
++            }
++            if transaction.getCurrent() == nil { transaction.setCurrentId(ann) }
++            let _ = updateProxySettingsInteractively(transaction: transaction) { _ in
++                let server = ProxyServerSettings(host: "127.0.0.1", port: 1, connection: .socks5(username: nil, password: nil))
++                return ProxySettings(enabled: true, servers: [server], activeServer: server, useForCalls: false)
++            }
++        }
++    }
++
++    static func seed(_ transaction: Transaction, id: AccountRecordId) -> AuthorizedAccountState {
++        for record in [ann, bob] {
++            let user = TelegramUser(id: peer(record), accessHash: nil, firstName: record == ann ? "Ann" : "Bob", lastName: nil, username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
++            transaction.updatePeersInternal([user]) { _, new in new }
++        }
++        for hole in transaction.allChatListHoles(groupId: .root) {
++            transaction.replaceChatListHole(groupId: .root, index: hole.index, hole: nil)
++        }
++        transaction.updatePeerChatListInclusion(partner(id), inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++        transaction.removeHole(peerId: partner(id), threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
++        let greeting = makeMessage(id: id, number: 1, author: bob, text: "Where should we meet for dinner?", timestamp: Int32(Date().timeIntervalSince1970) - 60)
++        let _ = transaction.addMessages([greeting], location: .UpperHistoryBlock)
++        return AuthorizedAccountState(isTestingEnvironment: false, masterDatacenterId: 2, peerId: peer(id), state: nil, invalidatedChannels: [])
++    }
++
++    private static func makeMessage(id: AccountRecordId, number: Int32, author: AccountRecordId, text: String, timestamp: Int32) -> StoreMessage {
++        StoreMessage(id: MessageId(peerId: partner(id), namespace: Namespaces.Message.Cloud, id: number), customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: timestamp, flags: author == id ? [] : [.Incoming], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: peer(author), text: text, attributes: [], media: [])
++    }
++
++    static func register(id: AccountRecordId, postbox: Postbox) {
++        queue.sync {
++            // Telegram can open more than one Postbox for an account; update each so every live view refreshes.
++            databases.append((id, postbox))
++            NSLog("LocalDinnerDemo: registered account %lld (%d open databases)", id.int64, databases.count)
++            // Chat history waits for the partner's cached profile, which normally comes from the server.
++            let _ = postbox.transaction { transaction in
++                transaction.updatePeerCachedData(peerIds: [partner(id)]) { _, current in
++                    let cached = current as? CachedUserData ?? CachedUserData()
++                    if case .known = cached.businessIntro { return cached }
++                    return cached.withUpdatedBusinessIntro(nil)
++                }
++            }.startStandalone()
++            if let history = try? journal?.history() { project(history, id: id, postbox: postbox) }
++        }
++    }
++
++    private static func project(_ history: [DinnerRevision], id: AccountRecordId, postbox: Postbox) {
++        guard let first = history.first, let last = history.last else { return }
++        NSLog("LocalDinnerDemo: projecting revision %d into account %lld", history.count, id.int64)
++        let messageId = MessageId(peerId: partner(id), namespace: Namespaces.Message.Cloud, id: 2)
++        var message = makeMessage(id: id, number: 2, author: ann, text: last.text, timestamp: Int32(first.date.timeIntervalSince1970))
++        if history.count > 1 {
++            message = message.withUpdatedAttributes([EditedMessageAttribute(date: Int32(last.date.timeIntervalSince1970), isHidden: false)])
++        }
++        let _ = postbox.transaction { transaction in
++            if transaction.getMessage(messageId) == nil {
++                // Mark message 1 as the proven top so Postbox does not open a gap under the projected notice.
++                transaction.setMessageHistoryAnchor(peerId: partner(id), namespace: Namespaces.Message.Cloud, anchor: .id(1))
++                let _ = transaction.addMessages([message], location: .UpperHistoryBlock)
++            } else {
++                transaction.updateMessage(messageId) { _ in .update(message) }
++            }
++            // The demo chat has no server to fill gaps, so keep its whole local history visible.
++            transaction.removeHole(peerId: partner(id), threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... (Int32.max - 1))
++            transaction.setMessageHistoryAnchor(peerId: partner(id), namespace: Namespaces.Message.Cloud, anchor: .id(2))
++        }.startStandalone()
++    }
++
++    /// Re-reads the journal and updates every open copy of the notice, for example after a conflict.
++    public static func refresh() {
++        queue.sync {
++            guard let history = try? journal?.history() else { return }
++            for database in databases { project(history, id: database.id, postbox: database.postbox) }
++        }
++    }
++
++    public static func history() throws -> [DinnerRevision] {
++        guard let journal else { throw CocoaError(.fileNoSuchFile) }
++        return try journal.history()
++    }
++
++    public static func save(id: AccountRecordId, text: String, version: Int) throws {
++        try queue.sync {
++            guard let journal else { throw CocoaError(.fileNoSuchFile) }
++            let history = try journal.append(author: id == ann ? "Ann" : "Bob", text: text, basedOn: version)
++            for database in databases { project(history, id: database.id, postbox: database.postbox) }
++        }
++    }
++}
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageEventLogPreviousMessageContentNode/Sources/ChatMessageEventLogPreviousMessageContentNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageEventLogPreviousMessageContentNode/Sources/ChatMessageEventLogPreviousMessageContentNode.swift
+index 7d2ed4976..7ccf043aa 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageEventLogPreviousMessageContentNode/Sources/ChatMessageEventLogPreviousMessageContentNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageEventLogPreviousMessageContentNode/Sources/ChatMessageEventLogPreviousMessageContentNode.swift
+@@ -42,7 +42,8 @@ public final class ChatMessageEventLogPreviousMessageContentNode: ChatMessageBub
+                 }
+             }
+             
+-            let title: String = item.presentationData.strings.Channel_AdminLog_MessagePreviousMessage
++            // Recent Actions quotes the original message; the local demo's Edit History quotes the version before.
++            let title: String = item.associatedData.isRecentActions ? item.presentationData.strings.Channel_AdminLog_MessagePreviousMessage : "Previous version"
+             let text: String
+             if item.message.text.isEmpty {
+                 text = item.presentationData.strings.Channel_AdminLog_EmptyMessageText
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+index 6444271d5..fecb15cd4 100644
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -710,14 +710,17 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+         let isUITest = CommandLine.arguments.contains("--ui-test")
+ 
+         let rootPath: String
+-        if isUITest {
++        if LocalDinnerDemo.enabled {
++            // Under Library, which performAppGroupUpgrades keeps when a normal launch tidies the app group.
++            rootPath = rootPathForBasePath(appGroupUrl.path + "/Library/local-dinner-demo")
++        } else if isUITest {
+             let testDataPath = appGroupUrl.path + "/telegram-ui-tests-data"
+             let _ = try? FileManager.default.removeItem(atPath: testDataPath)
+             rootPath = rootPathForBasePath(testDataPath)
+         } else {
+             rootPath = rootPathForBasePath(appGroupUrl.path)
+         }
+-        if !isUITest {
++        if !isUITest && !LocalDinnerDemo.enabled {
+             performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
+         }
+         
+@@ -1119,7 +1122,10 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
+             }
+         }
+         
+-        let sharedContextSignal = currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle)
++        let demoSetup: Signal<Void, NoError> = LocalDinnerDemo.enabled ? LocalDinnerDemo.configure(root: rootPath, manager: accountManager) : .single(())
++        let sharedContextSignal = demoSetup |> mapToSignal { _ in
++            currentPresentationDataAndSettings(accountManager: accountManager, systemUserInterfaceStyle: systemUserInterfaceStyle)
++        }
+         |> map { initialPresentationDataAndSettings -> (AccountManager, InitialPresentationDataAndSettings) in
+             return (accountManager, initialPresentationDataAndSettings)
+         }
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+index bacb57f89..e3c2ec2d0 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerLoadDisplayNode.swift
+@@ -1001,6 +1001,7 @@ extension ChatControllerImpl {
+             guard let strongSelf = self else {
+                 return false
+             }
++            if let accepted = strongSelf.sendDinnerNoticeIfNeeded(messages, silentPosting: silentPosting, scheduleTime: scheduleTime, repeatPeriod: repeatPeriod, postpone: postpone) { return accepted }
+             strongSelf.companionNoteOutgoing(messages)
+ 
+             var correlationIds: [Int64] = []
+@@ -2093,6 +2094,24 @@ extension ChatControllerImpl {
+                 return
+             }
+             
++            if LocalDinnerDemo.enabled, editMessage.messageId.peerId == LocalDinnerDemo.partner(strongSelf.context.account.id), editMessage.messageId.namespace == Namespaces.Message.Cloud, editMessage.messageId.id == 2 {
++                do {
++                    guard let base = strongSelf.dinnerEditBase else { throw DinnerRevisionError.conflict }
++                    try LocalDinnerDemo.save(id: strongSelf.context.account.id, text: editMessage.inputState.inputText.string, version: base)
++                    strongSelf.dinnerEditBase = nil
++                    strongSelf.interfaceInteraction?.setupEditMessage(nil, { _ in })
++                } catch {
++                    if case DinnerRevisionError.conflict = error {
++                        // Keep the newer saved text and show it in the bubble; drop the stale draft.
++                        strongSelf.dinnerEditBase = nil
++                        strongSelf.interfaceInteraction?.setupEditMessage(nil, { _ in })
++                        LocalDinnerDemo.refresh()
++                    }
++                    strongSelf.dinnerNotice(error.localizedDescription, title: "Edit not saved")
++                }
++                return
++            }
++
+             let sourceMessage: Signal<EngineMessage?, NoError>
+             sourceMessage = strongSelf.context.engine.data.get(TelegramEngine.EngineData.Item.Messages.Message(id: editMessage.messageId))
+             
+diff --git a/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift b/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift
+index fe873b27d..ffbc22cf3 100644
+--- a/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift
++++ b/submodules/TelegramUI/Sources/Chat/ChatControllerOpenMessageContextMenu.swift
+@@ -47,14 +47,15 @@ extension ChatControllerImpl {
+                 return
+             }
+ 
++            let isDinnerNotice = LocalDinnerDemo.enabled && message.id.peerId == LocalDinnerDemo.partner(self.context.account.id) && message.id.id == 2 && message.id.namespace == Namespaces.Message.Cloud
+             let canBypassReactionRestrictions = canBypassRestrictions(chatPresentationInterfaceState: self.presentationInterfaceState)
+ 
+             let _ = combineLatest(queue: .mainQueue(),
+                 self.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: self.context.account.peerId)),
+-                contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState: self.presentationInterfaceState, context: self.context, messages: updatedMessages, controllerInteraction: self.controllerInteraction, selectAll: selectAll, interfaceInteraction: self.interfaceInteraction, messageNode: node as? ChatMessageItemView),
+-                peerMessageAllowedReactions(context: self.context, message: topMessage, ignoreDefault: canBypassReactionRestrictions),
+-                peerMessageSelectedReactions(context: self.context, message: EngineMessage(topMessage)),
+-                topMessageReactions(context: self.context, message: topMessage, subPeerId: self.chatLocation.threadId.flatMap(EnginePeer.Id.init), ignoreDefault: canBypassReactionRestrictions),
++                isDinnerNotice ? .single(ContextController.Items()) : contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState: self.presentationInterfaceState, context: self.context, messages: updatedMessages, controllerInteraction: self.controllerInteraction, selectAll: selectAll, interfaceInteraction: self.interfaceInteraction, messageNode: node as? ChatMessageItemView),
++                isDinnerNotice ? .single((nil, false)) : peerMessageAllowedReactions(context: self.context, message: topMessage, ignoreDefault: canBypassReactionRestrictions),
++                isDinnerNotice ? .single(([], [])) : peerMessageSelectedReactions(context: self.context, message: EngineMessage(topMessage)),
++                isDinnerNotice ? .single([]) : topMessageReactions(context: self.context, message: topMessage, subPeerId: self.chatLocation.threadId.flatMap(EnginePeer.Id.init), ignoreDefault: canBypassReactionRestrictions),
+                 ApplicationSpecificNotice.getChatTextSelectionTips(accountManager: self.context.sharedContext.accountManager)
+             ).startStandalone(next: { [weak self] peer, actions, allowedReactionsAndStars, selectedReactions, topReactions, chatTextSelectionTips in
+                 guard let self else {
+@@ -64,6 +65,25 @@ extension ChatControllerImpl {
+                 var (allowedReactions, _) = allowedReactionsAndStars
+                 
+                 var actions = actions
++                if isDinnerNotice {
++                    actions.content = .list([
++                        .action(ContextMenuActionItem(text: "Edit shared notice", icon: { _ in nil }, action: { [weak self] controller, _ in
++                            controller?.dismiss(completion: {
++                                guard let self else { return }
++                                do {
++                                    let history = try LocalDinnerDemo.history()
++                                    guard history.last?.text == message.text else { throw DinnerRevisionError.conflict }
++                                    self.dinnerEditBase = history.count
++                                    self.interfaceInteraction?.setupEditMessage(message.id, { _ in })
++                                } catch { self.dinnerNotice(error.localizedDescription) }
++                            })
++                        })),
++                        .action(ContextMenuActionItem(text: "Edit History", icon: { _ in nil }, action: { [weak self] controller, _ in
++                            controller?.dismiss(completion: { self?.showDinnerHistory() })
++                        }))
++                    ])
++                    allowedReactions = nil
++                }
+                 switch actions.content {
+                 case let .list(itemList):
+                     if itemList.isEmpty {
+@@ -702,3 +722,29 @@ final class ChatControllerContextReferenceContentSource: ContextReferenceContent
+         return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds.inset(by: self.insets), insets: self.contentInsets, actionsPosition: self.actionsOnTop ? .top : .bottom)
+     }
+ }
++
++extension ChatControllerImpl {
++    func dinnerNotice(_ text: String, title: String = "Shared dinner notice") {
++        let alert = UIAlertController(title: title, message: text, preferredStyle: .alert)
++        alert.addAction(UIAlertAction(title: "Done", style: .default))
++        self.effectiveNavigationController?.view.window?.rootViewController?.present(alert, animated: true)
++    }
++
++    /// Pushes the read-only Edit History page; the chat stays underneath, so Back returns to the same position.
++    private func showDinnerHistory() {
++        let revisions: [DinnerRevision]
++        do {
++            revisions = try LocalDinnerDemo.history()
++        } catch {
++            self.dinnerNotice(error.localizedDescription)
++            return
++        }
++        let context = self.context
++        let peerIds = [LocalDinnerDemo.ann, LocalDinnerDemo.bob].map(LocalDinnerDemo.peer)
++        let _ = (context.engine.data.get(EngineDataList(peerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init(id:))))
++        |> deliverOnMainQueue).startStandalone(next: { [weak self] peers in
++            guard let self else { return }
++            self.effectiveNavigationController?.pushViewController(DinnerEditHistoryScreen(context: context, revisions: revisions, peers: peers.compactMap { $0 }))
++        })
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index 51ea8df48..b43fdb78c 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -9201,11 +9201,40 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         return .single(false)
+     }
+     
++    var dinnerEditBase: Int?
++
++    /// Creates the shared notice from Ann's first send in the demo chat, but only when that send is a plain text
++    /// with nothing else attached. Replies, formatting, link previews, effects, media, threads, silent or scheduled
++    /// sends and every other case return nil and keep Telegram's normal send semantics.
++    func sendDinnerNoticeIfNeeded(_ messages: [EnqueueMessage], silentPosting: Bool? = nil, scheduleTime: Int32? = nil, repeatPeriod: Int32? = nil, postpone: Bool = false) -> Bool? {
++        guard LocalDinnerDemo.enabled, self.subject == nil, self.chatLocation.peerId == LocalDinnerDemo.partner(self.context.account.id),
++              self.context.account.id == LocalDinnerDemo.ann, silentPosting == nil, scheduleTime == nil, repeatPeriod == nil, !postpone,
++              messages.count == 1,
++              case let .message(text, attributes, inlineStickers, nil, nil, nil, nil, nil, _, _) = messages[0],
++              attributes.isEmpty, inlineStickers.isEmpty,
++              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
++              (try? LocalDinnerDemo.history().isEmpty) == true else { return nil }
++        do {
++            try LocalDinnerDemo.save(id: self.context.account.id, text: text, version: 0)
++            // The notice is projected without a send correlation id, so clear the composer here.
++            DispatchQueue.main.async { [weak self] in
++                self?.updateChatPresentationInterfaceState(animated: true, interactive: false, { state in
++                    state.updatedInterfaceState { $0.withUpdatedComposeInputState(ChatTextInputState(inputText: NSAttributedString())) }
++                })
++            }
++            return true
++        } catch {
++            self.dinnerNotice(error.localizedDescription)
++            return false
++        }
++    }
++
+     func sendMessages(_ messages: [EnqueueMessage], media: Bool = false, postpone: Bool = false, commit: Bool = false, presentSchedulePickerInOverlay: Bool = false) {
+         if case let .customChatContents(customChatContents) = self.subject {
+             customChatContents.enqueueMessages(messages: messages)
+             return
+         }
++        if !media && !postpone && !commit && !presentSchedulePickerInOverlay, self.sendDinnerNoticeIfNeeded(messages) != nil { return }
+         self.companionNoteOutgoing(messages)
+         
+         guard let peerId = self.chatLocation.peerId else {
+diff --git a/submodules/TelegramUI/Sources/DinnerEditHistoryScreen.swift b/submodules/TelegramUI/Sources/DinnerEditHistoryScreen.swift
+new file mode 100644
+index 000000000..4c5be27c8
+--- /dev/null
++++ b/submodules/TelegramUI/Sources/DinnerEditHistoryScreen.swift
+@@ -0,0 +1,228 @@
++import Foundation
++import UIKit
++import Display
++import AsyncDisplayKit
++import TelegramCore
++import TelegramPresentationData
++import AccountContext
++import WallpaperBackgroundNode
++import ChatMessageItem
++
++/// Read-only Edit History page for the local demo's shared notice. It is built from the parts a channel's Recent
++/// Actions uses: a rotated chat list over the chat wallpaper, service messages naming who changed the notice, and
++/// stock bubbles that quote the previous version. It has no input panel.
++final class DinnerEditHistoryScreen: ViewController {
++    private let context: AccountContext
++    private let presentationData: PresentationData
++    private let revisions: [DinnerRevision]
++    private let peers: [EnginePeer]
++
++    private var historyNode: DinnerEditHistoryNode {
++        return self.displayNode as! DinnerEditHistoryNode
++    }
++
++    init(context: AccountContext, revisions: [DinnerRevision], peers: [EnginePeer]) {
++        self.context = context
++        self.presentationData = context.sharedContext.currentPresentationData.with { $0 }
++        self.revisions = revisions
++        self.peers = peers
++        super.init(navigationBarPresentationData: NavigationBarPresentationData(presentationData: self.presentationData))
++        self.title = "Edit History"
++    }
++
++    required init(coder aDecoder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override func loadDisplayNode() {
++        self.displayNode = DinnerEditHistoryNode(context: self.context, presentationData: self.presentationData, revisions: self.revisions, peers: self.peers)
++        self.displayNodeDidLoad()
++    }
++
++    override func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
++        super.containerLayoutUpdated(layout, transition: transition)
++        self.historyNode.update(layout: layout, navigationHeight: self.navigationLayout(layout: layout).navigationFrame.maxY, transition: transition)
++    }
++}
++
++private final class DinnerEditHistoryNode: ASDisplayNode {
++    private let backgroundNode: WallpaperBackgroundNode
++    private let listNode: ListViewImpl
++    private var items: [ListViewItem] = []
++    private var didInsertItems = false
++
++    init(context: AccountContext, presentationData: PresentationData, revisions: [DinnerRevision], peers: [EnginePeer]) {
++        self.backgroundNode = createWallpaperBackgroundNode(context: context, forChatDisplay: true)
++        self.backgroundNode.isUserInteractionEnabled = false
++        self.backgroundNode.update(wallpaper: presentationData.chatWallpaper, animated: false)
++        self.backgroundNode.updateBubbleTheme(bubbleTheme: presentationData.theme, bubbleCorners: presentationData.chatBubbleCorners)
++
++        // Like a chat, the list is rotated: index 0 is the newest row, at the bottom.
++        self.listNode = ListViewImpl()
++        self.listNode.transform = CATransform3DMakeRotation(CGFloat(Double.pi), 0.0, 0.0, 1.0)
++        self.listNode.verticalScrollIndicatorColor = presentationData.theme.list.scrollIndicatorColor
++
++        super.init()
++        self.setViewBlock { UITracingLayerView() }
++        self.backgroundColor = presentationData.theme.list.plainBackgroundColor
++        self.addSubnode(self.backgroundNode)
++        self.addSubnode(self.listNode)
++
++        if let shared = context.sharedContext as? SharedAccountContextImpl {
++            self.items = dinnerHistoryItems(context: context, shared: shared, presentationData: presentationData, revisions: revisions, peers: peers, backgroundNode: self.backgroundNode).reversed()
++        }
++    }
++
++    func update(layout: ContainerViewLayout, navigationHeight: CGFloat, transition: ContainedViewLayoutTransition) {
++        let bounds = CGRect(origin: CGPoint(), size: layout.size)
++        transition.updateFrame(node: self.backgroundNode, frame: bounds)
++        self.backgroundNode.updateLayout(size: layout.size, displayMode: .aspectFill, transition: transition)
++        transition.updateBounds(node: self.listNode, bounds: bounds)
++        transition.updatePosition(node: self.listNode, position: bounds.center)
++
++        // Rotated list: its top inset is the screen's bottom edge.
++        let bottomInset = max(layout.intrinsicInsets.bottom, layout.safeInsets.bottom) + 10.0
++        let insets = UIEdgeInsets(top: bottomInset, left: layout.safeInsets.right, bottom: navigationHeight + 6.0, right: layout.safeInsets.left)
++        let (duration, curve) = listViewAnimationDurationAndCurve(transition: transition)
++        let sizeAndInsets = ListViewUpdateSizeAndInsets(size: layout.size, insets: insets, duration: duration, curve: curve)
++
++        var insertions: [ListViewInsertItem] = []
++        if !self.didInsertItems {
++            self.didInsertItems = true
++            insertions = self.items.enumerated().map { ListViewInsertItem(index: $0.offset, previousIndex: nil, item: $0.element, directionHint: nil) }
++        }
++        self.listNode.transaction(deleteIndices: [], insertIndicesAndItems: insertions, updateIndicesAndItems: [], options: [.Synchronous, .LowLatency], scrollToItem: nil, additionalScrollDistance: 0.0, updateSizeAndInsets: sizeAndInsets, stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
++    }
++}
++
++/// For each version, in time order: a service message with the version number, author, time and the change, then the
++/// version's text in a stock bubble with the changed words in bold and, after the first version, the previous version
++/// quoted below it with the replaced words struck through.
++private func dinnerHistoryItems(context: AccountContext, shared: SharedAccountContextImpl, presentationData: PresentationData, revisions: [DinnerRevision], peers: [EnginePeer], backgroundNode: ASDisplayNode) -> [ListViewItem] {
++    let chatPeerId = LocalDinnerDemo.partner(context.account.id)
++    var peerMap = EngineSimpleDictionary<EnginePeer.Id, EngineRawPeer>()
++    for peer in peers {
++        peerMap[peer.id] = peer._asPeer()
++    }
++    let formatter = DateFormatter()
++    formatter.locale = Locale(identifier: "en_US")
++    formatter.dateStyle = .medium
++    formatter.timeStyle = .short
++
++    func makeMessage(stableId: UInt32, author: EngineRawPeer?, text: String, entities: [MessageTextEntity], date: Date, edited: Bool, media: [EngineRawMedia]) -> EngineRawMessage {
++        var attributes: [EngineMessage.Attribute] = []
++        if !entities.isEmpty {
++            attributes.append(TextEntitiesMessageAttribute(entities: entities))
++        }
++        if edited {
++            attributes.append(EditedMessageAttribute(date: Int32(date.timeIntervalSince1970), isHidden: false))
++        }
++        let incoming = author?.id != context.account.peerId
++        return EngineRawMessage(stableId: stableId, stableVersion: 0, id: EngineMessage.Id(peerId: chatPeerId, namespace: Namespaces.Message.Cloud, id: Int32(stableId)), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: Int32(date.timeIntervalSince1970), flags: incoming || !media.isEmpty ? [.Incoming] : [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: author, text: text, attributes: attributes, media: media, peers: peerMap, associatedMessages: EngineSimpleDictionary(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
++    }
++
++    var items: [ListViewItem] = []
++    for (index, revision) in revisions.enumerated() {
++        let author = peerMap[LocalDinnerDemo.authorPeer(revision.author)]
++        let previous = index > 0 ? revisions[index - 1] : nil
++        let diff = previous.map { dinnerDiff(from: $0.text, to: revision.text) }
++
++        // Service message: "Version 2 · Bob edited the message", the time, and the change.
++        let action = index == 0 ? "posted the original message" : "edited the message"
++        var header = "Version \(index + 1) · \(revision.author) \(action)\n\(formatter.string(from: revision.date))"
++        if let diff {
++            header += "\n" + diff.summary
++        }
++        let nameStart = ("Version \(index + 1) · " as NSString).length
++        let headerEntities = [MessageTextEntity(range: nameStart ..< nameStart + (revision.author as NSString).length, type: .Bold)]
++        let service = makeMessage(stableId: UInt32(1000 + index * 2), author: author, text: "", entities: [], date: revision.date, edited: false, media: [TelegramMediaAction(action: .customText(text: header, entities: headerEntities, additionalAttributes: nil))])
++        items.append(shared.makeDinnerHistoryItem(context: context, message: EngineMessage(service), presentationData: presentationData, backgroundNode: backgroundNode, additionalContent: nil))
++
++        // The version itself, with the previous version quoted under it.
++        let added = diff?.added.map { MessageTextEntity(range: $0.location ..< $0.location + $0.length, type: .Bold) } ?? []
++        let bubble = makeMessage(stableId: UInt32(1001 + index * 2), author: author, text: revision.text, entities: added, date: revision.date, edited: index > 0, media: [])
++        var additionalContent: ChatMessageItemAdditionalContent?
++        if let previous, let diff {
++            let removed = diff.removed.map { MessageTextEntity(range: $0.location ..< $0.location + $0.length, type: .Strikethrough) }
++            // The quote is the bubble's last part, so its message also sets the bubble's time and status: give it the
++            // current version's author and time. Only its text and entities are shown.
++            let previousMessage = makeMessage(stableId: UInt32(5000 + index), author: author, text: previous.text, entities: removed, date: revision.date, edited: false, media: [])
++            additionalContent = .eventLogPreviousMessage(previousMessage)
++        }
++        items.append(shared.makeDinnerHistoryItem(context: context, message: EngineMessage(bubble), presentationData: presentationData, backgroundNode: backgroundNode, additionalContent: additionalContent))
++    }
++    return items
++}
++
++struct DinnerDiff {
++    /// Ranges in the old text (UTF-16) of words that were replaced or removed.
++    var removed: [NSRange]
++    /// Ranges in the new text (UTF-16) of words that were added.
++    var added: [NSRange]
++    /// A one-line description such as `Changed "6" → "7"`.
++    var summary: String
++}
++
++/// A word-level diff of two versions, from their longest common subsequence of words.
++func dinnerDiff(from old: String, to new: String) -> DinnerDiff {
++    func words(_ text: String) -> [(String, NSRange)] {
++        let string = text as NSString
++        let regex = try! NSRegularExpression(pattern: "\\S+")
++        return regex.matches(in: text, range: NSRange(location: 0, length: string.length)).map { (string.substring(with: $0.range), $0.range) }
++    }
++    let a = words(old), b = words(new)
++    var table = Array(repeating: Array(repeating: 0, count: b.count + 1), count: a.count + 1)
++    for i in stride(from: a.count - 1, through: 0, by: -1) {
++        for j in stride(from: b.count - 1, through: 0, by: -1) {
++            table[i][j] = a[i].0 == b[j].0 ? table[i + 1][j + 1] + 1 : max(table[i + 1][j], table[i][j + 1])
++        }
++    }
++    var keptA = Set<Int>(), keptB = Set<Int>()
++    var i = 0, j = 0
++    while i < a.count && j < b.count {
++        if a[i].0 == b[j].0 {
++            keptA.insert(i)
++            keptB.insert(j)
++            i += 1
++            j += 1
++        } else if table[i + 1][j] >= table[i][j + 1] {
++            i += 1
++        } else {
++            j += 1
++        }
++    }
++    // Runs of consecutive changed words, so a phrase is marked as one range.
++    func runs(_ list: [(String, NSRange)], kept: Set<Int>) -> [(text: String, range: NSRange)] {
++        var result: [(text: String, range: NSRange)] = []
++        var index = 0
++        while index < list.count {
++            if kept.contains(index) {
++                index += 1
++                continue
++            }
++            var end = index
++            while end + 1 < list.count && !kept.contains(end + 1) {
++                end += 1
++            }
++            let range = NSUnionRange(list[index].1, list[end].1)
++            result.append((list[index ... end].map { $0.0 }.joined(separator: " "), range))
++            index = end + 1
++        }
++        return result
++    }
++    let removed = runs(a, kept: keptA), added = runs(b, kept: keptB)
++    func clip(_ text: String) -> String {
++        return text.count > 28 ? String(text.prefix(27)) + "…" : text
++    }
++    let summary: String
++    if removed.isEmpty && added.isEmpty {
++        summary = "No change"
++    } else if removed.isEmpty {
++        summary = "Added \"\(clip(added.map { $0.text }.joined(separator: " … ")))\""
++    } else if added.isEmpty {
++        summary = "Removed \"\(clip(removed.map { $0.text }.joined(separator: " … ")))\""
++    } else {
++        summary = "Changed \"\(clip(removed.map { $0.text }.joined(separator: " … ")))\" → \"\(clip(added.map { $0.text }.joined(separator: " … ")))\""
++    }
++    return DinnerDiff(removed: removed.map { $0.range }, added: added.map { $0.range }, summary: summary)
++}
+diff --git a/submodules/TelegramUI/Sources/SharedAccountContext.swift b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+index 6182073cc..4a9b492a4 100644
+--- a/submodules/TelegramUI/Sources/SharedAccountContext.swift
++++ b/submodules/TelegramUI/Sources/SharedAccountContext.swift
+@@ -2828,7 +2828,7 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+ 
+     /// The item behind both the preview and the feed bubble; `feedActions` is set for the feed, which draws no
+     /// bubble background or author line and routes its taps to the host.
+-    private func makeStandaloneChatMessageItem(context: AccountContext, messages: [EngineMessage], theme: PresentationTheme, strings: PresentationStrings, wallpaper: TelegramWallpaper, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, dateTimeFormat: PresentationDateTimeFormat, nameOrder: PresentationPersonNameOrder, forcedResourceStatus: FileMediaResourceStatus?, tapMessage: ((EngineMessage) -> Void)?, clickThroughMessage: ((UIView?, CGPoint?) -> Void)?, backgroundNode: ASDisplayNode?, availableReactions: AvailableReactions?, accountPeer: EnginePeer?, isCentered: Bool, isPreview: Bool, isStandalone: Bool, rank: String?, rankRole: ChatRankInfoScreenRole?, isGiftMessageComposerPreview: Bool, activateGiftMessageInput: (() -> Void)?, feedActions: ChatMessageFeedItemActions?, requestUpdate: (() -> Void)?) -> ListViewItem {
++    private func makeStandaloneChatMessageItem(context: AccountContext, messages: [EngineMessage], theme: PresentationTheme, strings: PresentationStrings, wallpaper: TelegramWallpaper, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, dateTimeFormat: PresentationDateTimeFormat, nameOrder: PresentationPersonNameOrder, forcedResourceStatus: FileMediaResourceStatus?, tapMessage: ((EngineMessage) -> Void)?, clickThroughMessage: ((UIView?, CGPoint?) -> Void)?, backgroundNode: ASDisplayNode?, availableReactions: AvailableReactions?, accountPeer: EnginePeer?, isCentered: Bool, isPreview: Bool, isStandalone: Bool, rank: String?, rankRole: ChatRankInfoScreenRole?, isGiftMessageComposerPreview: Bool, activateGiftMessageInput: (() -> Void)?, feedActions: ChatMessageFeedItemActions?, requestUpdate: (() -> Void)?, additionalContent: ChatMessageItemAdditionalContent? = nil) -> ListViewItem {
+         let messages = messages.map { $0._asMessage() }
+         let controllerInteraction: ChatControllerInteraction
+ 
+@@ -3195,9 +3195,15 @@ public final class SharedAccountContextImpl: SharedAccountContext {
+             controllerInteraction: controllerInteraction,
+             content: content,
+             disableDate: true,
+-            additionalContent: nil
++            additionalContent: additionalContent
+         )
+     }
++
++    /// One read-only row of the local demo's Edit History page: a stock chat bubble or service message, optionally
++    /// followed by the previous version, as a channel's Recent Actions shows an edited message.
++    func makeDinnerHistoryItem(context: AccountContext, message: EngineMessage, presentationData: PresentationData, backgroundNode: ASDisplayNode, additionalContent: ChatMessageItemAdditionalContent?) -> ListViewItem {
++        return self.makeStandaloneChatMessageItem(context: context, messages: [message], theme: presentationData.theme, strings: presentationData.strings, wallpaper: presentationData.chatWallpaper, fontSize: presentationData.chatFontSize, chatBubbleCorners: presentationData.chatBubbleCorners, dateTimeFormat: presentationData.dateTimeFormat, nameOrder: presentationData.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: backgroundNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: false, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil, feedActions: nil, requestUpdate: nil, additionalContent: additionalContent)
++    }
+     
+     public func makeChatMessageDateHeaderItem(context: AccountContext, timestamp: Int32, theme: PresentationTheme, strings: PresentationStrings, wallpaper: TelegramWallpaper, fontSize: PresentationFontSize, chatBubbleCorners: PresentationChatBubbleCorners, dateTimeFormat: PresentationDateTimeFormat, nameOrder: PresentationPersonNameOrder) -> ListViewItemHeader {
+         return ChatMessageDateHeader(timestamp: timestamp, separableThreadId: nil, scheduled: false, displayHeader: nil, presentationData: ChatPresentationData(theme: ChatPresentationThemeData(theme: theme, wallpaper: wallpaper), fontSize: fontSize, strings: strings, dateTimeFormat: dateTimeFormat, nameDisplayOrder: nameOrder, disableAnimations: false, largeEmoji: false, chatBubbleCorners: chatBubbleCorners, animatedEmojiScale: 1.0, isPreview: true), controllerInteraction: nil, context: context)
